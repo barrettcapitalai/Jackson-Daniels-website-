@@ -1,0 +1,9 @@
+{
+  "name": "jackson-daniels-site",
+  "private": true,
+  "type": "module",
+  "description": "Jackson Daniels NIL site — single-file front end + Netlify functions",
+  "dependencies": {
+    "@netlify/blobs": "^9.0.0"
+  }
+}
