@@ -3,12 +3,18 @@ import { getStore } from "@netlify/blobs";
 /**
  * get-stats — single self-refreshing stats endpoint
  * ---------------------------------------------------------------------------
- * Serves cached stats and, when the cache is older than MAX_AGE (or empty),
- * refreshes from the CollegeFootballData (CFBD) API, saves it, and returns it.
+ * The website calls this. It serves cached stats and, when the cache is older
+ * than MAX_AGE (or empty), refreshes from the CollegeFootballData (CFBD) API,
+ * saves the result, and returns it. No scheduled job, no manual seeding — the
+ * first visit after deploy fills the cache.
  *
  * Requires CFBD_API_KEY in Netlify → Site settings → Environment variables.
- * Stat set is matched to Jackson's position (cornerback / defensive back):
- *   tackles, solo, TFL, INT, passes defended, kick-return yards.
+ * Get a free key at https://collegefootballdata.com/key (it is emailed to you).
+ * A key is REQUIRED — without it this endpoint returns "Stats unavailable".
+ *
+ * CFBD free tier is a shared monthly quota across all athlete sites. With a
+ * multi-athlete roster we refresh at most once per day, which keeps every site
+ * well under the limit.
  * ---------------------------------------------------------------------------
  */
 
@@ -17,9 +23,7 @@ const TEAM = "Idaho State";
 const PLAYER = "Jackson Daniels";
 const STORE = "athlete-stats";
 const KEY = "jackson-daniels";
-// Once a day is plenty for weekly college games — keeps a 6-athlete roster
-// well under the CFBD free tier (1,000 calls/month total).
-const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_AGE_MS = 24 * 60 * 60 * 1000; // refresh at most once a day
 
 // Optional: set to his CFBD numeric playerId for exact matching. Find it via
 //   GET /player/search?searchTerm=Daniels&team=Idaho State
@@ -55,37 +59,62 @@ function val(g, camel, snake) {
   return g[camel] ?? g[snake];
 }
 
-async function fetchFresh(key) {
-  const season = currentSeason();
-
-  const allStats = await cfbd("/stats/player/season", { year: season, team: TEAM }, key);
-  // One-time field check: console.log("sample row:", JSON.stringify(allStats[0]));
-  const rows = allStats.filter((s) =>
+async function playerRows(season, key) {
+  const all = await cfbd("/stats/player/season", { year: season, team: TEAM }, key);
+  return all.filter((s) =>
     PLAYER_ID ? String(s.playerId) === String(PLAYER_ID) : s.player === PLAYER
   );
+}
 
-  // Defensive-back stat set
-  const tot = pick(rows, "defensive", "TOT");
-  const solo = pick(rows, "defensive", "SOLO");
+async function completedGames(season, key) {
+  const games = await cfbd("/games", { year: season, team: TEAM, seasonType: "both" }, key);
+  return games
+    .filter((g) => val(g, "completed", "completed"))
+    .sort(
+      (a, b) =>
+        new Date(val(b, "startDate", "start_date")) - new Date(val(a, "startDate", "start_date"))
+    );
+}
+
+async function fetchFresh(key) {
+  // Use the current season, but fall back to the previous season when the
+  // player has no rows yet (offseason / very early in a new season). This keeps
+  // his most recent real stats on the page year-round.
+  let season = currentSeason();
+  let rows = await playerRows(season, key);
+  if (!rows.length) {
+    const prev = season - 1;
+    const prevRows = await playerRows(prev, key);
+    if (prevRows.length) {
+      season = prev;
+      rows = prevRows;
+    }
+  }
+
+  // Cornerback / defensive back stat set (Jackson)
+  const totTackles = pick(rows, "defensive", "TOT");
+  const soloTackles = pick(rows, "defensive", "SOLO");
   const tfl = pick(rows, "defensive", "TFL");
-  const intc = pick(rows, "interceptions", "INT") ?? pick(rows, "defensive", "INT");
+  const ints = pick(rows, "interceptions", "INT") ?? pick(rows, "defensive", "INT");
   const pd = pick(rows, "defensive", "PD");
   const krYds = pick(rows, "kickReturns", "YDS");
 
   const fmt = (v) => (v == null ? "—" : String(v));
   const line = [
-    { label: "TACKLES", value: fmt(tot) },
-    { label: "SOLO", value: fmt(solo) },
+    { label: "TACKLES", value: fmt(totTackles) },
+    { label: "SOLO", value: fmt(soloTackles) },
     { label: "TFL", value: fmt(tfl) },
-    { label: "INT", value: fmt(intc) },
+    { label: "INT", value: fmt(ints) },
     { label: "PASSES DEF", value: fmt(pd) },
     { label: "KR YDS", value: fmt(krYds) },
   ];
 
-  const games = await cfbd("/games", { year: season, team: TEAM, seasonType: "both" }, key);
-  const completed = games
-    .filter((g) => val(g, "completed", "completed"))
-    .sort((a, b) => new Date(val(b, "startDate", "start_date")) - new Date(val(a, "startDate", "start_date")));
+  // Last completed game — from the same season we used for stats; if that
+  // season has no completed games yet, fall back one season.
+  let completed = await completedGames(season, key);
+  if (!completed.length) {
+    completed = await completedGames(season - 1, key);
+  }
 
   let lastGame = null;
   if (completed.length) {
